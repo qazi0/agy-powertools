@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
@@ -938,4 +939,222 @@ test('Composer subagent role pill removes 168px hard cap and uses nested block e
   assert.equal(win.getComputedStyle(roleText).textOverflow, 'ellipsis');
   assert.equal(win.getComputedStyle(roleText).whiteSpace, 'nowrap');
   assert.equal(roleText.textContent, longRole);
+});
+
+test('Cross-process control mailbox delivers steer, queue, interrupt, and protocol interrupt between separate Node processes', async () => {
+  const s = makeSandbox('agy-xproc-steer-');
+  const childScript = join(s.dir, 'worker-host.mjs');
+  const extAgentUrl = new URL('../lib/external-agent.mjs', import.meta.url).href;
+  const settingsUrl = new URL('../lib/settings.mjs', import.meta.url).href;
+  const providersUrl = new URL('../lib/ai-providers-store.mjs', import.meta.url).href;
+
+  writeFileSync(childScript, `
+    import { createExternalAgentService } from ${JSON.stringify(extAgentUrl)};
+    import { createSettingsStore } from ${JSON.stringify(settingsUrl)};
+    import { createAiProvidersStore } from ${JSON.stringify(providersUrl)};
+
+    const dataDir = process.env.TEST_DATA_DIR;
+    const workspace = process.env.TEST_WORKSPACE;
+    const scenario = process.env.TEST_SCENARIO;
+    const sid = process.env.TEST_SID;
+
+    createSettingsStore(dataDir).set({ enabled: true, externalSubagents: true, externalWorkerTarget: 'prov_xproc::test-model', externalPermission: 'read-only' });
+    const providers = createAiProvidersStore(dataDir);
+    providers.upsert({ id: 'prov_xproc', name: 'XProc API', protocol: 'openai', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'sk-test-dummy', models: ['test-model'] });
+
+    let step = 0;
+    const seenMsgs = [];
+    const service = createExternalAgentService({
+      dataDir,
+      providerStore: providers,
+      completeAgentTurnFn: async ({ messages, signal }) => {
+        step += 1;
+        seenMsgs.push(messages.map(m => ({ role: m.role, content: m.content })));
+        if (scenario === 'steer-queue-redirect') {
+          if (step === 1) {
+            process.stdout.write(JSON.stringify({ event: 'ready', step, sid }) + '\\n');
+            await new Promise(resolve => setTimeout(resolve, 600));
+            return { ok: true, text: 'Step 1 done', toolCalls: [{ id: 'tc1', name: 'list_dir', arguments: { path: '.' } }], usage: { inputTokens: 10, outputTokens: 5 } };
+          }
+          if (step === 2) {
+            process.stdout.write(JSON.stringify({ event: 'step2', step, msgs: seenMsgs[1] }) + '\\n');
+            return await new Promise((resolve, reject) => {
+              const t = setTimeout(() => resolve({ ok: true, text: 'Should be redirected', toolCalls: [], usage: { inputTokens: 10, outputTokens: 5 } }), 10000);
+              signal.addEventListener('abort', () => { clearTimeout(t); reject(signal.reason); }, { once: true });
+            });
+          }
+          return { ok: true, text: 'Final after redirect', toolCalls: [], usage: { inputTokens: 12, outputTokens: 6 } };
+        }
+        process.stdout.write(JSON.stringify({ event: 'ready', step, sid }) + '\\n');
+        return await new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            const err = new Error('Interrupted cleanly');
+            err.name = 'AbortError';
+            err.code = 'ABORT_ERR';
+            reject(err);
+          }, { once: true });
+        });
+      }
+    });
+
+    const keepAlive = setInterval(() => {}, 1000);
+    const result = await service.runWorker({
+      initialSessionId: sid,
+      target: 'prov_xproc::test-model',
+      cwd: workspace,
+      prompt: 'Start task',
+      permission: 'read-only'
+    });
+    clearInterval(keepAlive);
+    process.stdout.write(JSON.stringify({ event: 'done', result, seenMsgs }) + '\\n');
+  `, 'utf8');
+
+  const runChild = (scenario, sid) => new Promise((resolveReady, rejectReady) => {
+    const child = spawn(process.execPath, [childScript], {
+      env: { ...process.env, TEST_DATA_DIR: s.dataDir, TEST_WORKSPACE: s.workspace, TEST_SCENARIO: scenario, TEST_SID: sid },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const events = [];
+    let buf = '';
+    let stderr = '';
+    let readySent = false;
+    let resolveDone;
+    const done = new Promise((r, j) => {
+      resolveDone = r;
+      child.once('error', err => { j(err); if (!readySent) rejectReady(err); });
+      child.once('close', code => {
+        if (!readySent) rejectReady(new Error(`Child exited early (${code}): ${stderr}`));
+        resolveDone({ code, events, stderr });
+      });
+    });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const evt = JSON.parse(line);
+        events.push(evt);
+        if (evt.event === 'ready' && !readySent) {
+          readySent = true;
+          resolveReady({ child, events, done });
+        }
+      }
+    });
+  });
+
+  try {
+    const { createAiProvidersStore } = await import('../lib/ai-providers-store.mjs');
+    createSettingsStore(s.dataDir).set({ enabled: true, externalSubagents: true, externalWorkerTarget: 'prov_xproc::test-model', externalPermission: 'read-only' });
+    const providers = createAiProvidersStore(s.dataDir);
+    providers.upsert({ id: 'prov_xproc', name: 'XProc API', protocol: 'openai', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'sk-test-dummy', models: ['test-model'] });
+    const sidecarService = createExternalAgentService({ dataDir: s.dataDir, providerStore: providers });
+
+    // Scenario 1: cross-process steer + queue + interrupt-redirect
+    const sid1 = 'ext_xproc_steer_01';
+    const proc1 = await runChild('steer-queue-redirect', sid1);
+    const liveStatus1 = sidecarService.getWorkerStatus({ sessionId: sid1 });
+    assert.equal(liveStatus1.worker?.liveControl, true);
+
+    const steerAck = await sidecarService.sendMessage({ sessionId: sid1, message: 'Check edge cases', mode: 'steer', allowResume: false });
+    assert.equal(steerAck.ok, true);
+    assert.equal(steerAck.live, true);
+    assert.equal(steerAck.inProcess, false);
+    assert.equal(steerAck.mode, 'steer');
+
+    const queueAck = await sidecarService.sendMessage({ sessionId: sid1, message: 'Also summarize files', mode: 'queue', allowResume: false });
+    assert.equal(queueAck.ok, true);
+    assert.equal(queueAck.live, true);
+    assert.equal(queueAck.inProcess, false);
+    assert.equal(queueAck.mode, 'queue');
+
+    const step2Deadline = Date.now() + 5000;
+    while (!proc1.events.some(e => e.event === 'step2') && Date.now() < step2Deadline) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    const step2Evt = proc1.events.find(e => e.event === 'step2');
+    assert.ok(step2Evt, 'Step 2 should start after step 1 finishes');
+    assert.ok(step2Evt.msgs.some(m => m.role === 'user' && m.content === 'Check edge cases'));
+    assert.ok(step2Evt.msgs.some(m => m.role === 'user' && m.content === 'Also summarize files'));
+
+    const redirAck = await sidecarService.sendMessage({ sessionId: sid1, message: 'Pivot now', mode: 'interrupt', allowResume: false });
+    assert.equal(redirAck.ok, true);
+    assert.equal(redirAck.live, true);
+    assert.equal(redirAck.inProcess, false);
+    assert.equal(redirAck.mode, 'interrupt');
+
+    const done1 = await proc1.done;
+    assert.equal(done1.code, 0, done1.stderr);
+    const finalEvt1 = done1.events.find(e => e.event === 'done');
+    assert.equal(finalEvt1.result.ok, true);
+    assert.equal(finalEvt1.result.text, 'Final after redirect');
+
+    const detail1 = sidecarService.getSessionDetail({ sessionId: sid1 });
+    assert.equal(detail1.ok, true);
+    const injected = detail1.session.turns[0].injectedMessages;
+    assert.ok(Array.isArray(injected) && injected.length === 3, 'All 3 injected messages should be persisted for UI rendering');
+    assert.deepEqual(injected.map(m => m.text), ['Check edge cases', 'Also summarize files', 'Pivot now']);
+    assert.ok(injected.every(m => m.injectedAt != null));
+
+    // Scenario 2: cross-process protocol-level interrupt
+    const sid2 = 'ext_xproc_int_02';
+    const proc2 = await runChild('interrupt', sid2);
+    const intAck = await sidecarService.interruptWorker({ sessionId: sid2, reason: 'User clicked Stop' });
+    assert.equal(intAck.ok, true);
+    assert.equal(intAck.interrupted, true);
+    assert.equal(intAck.inProcess, false);
+    assert.equal(intAck.method, 'loop-abort');
+
+    const done2 = await proc2.done;
+    const finalEvt2 = done2.events.find(e => e.event === 'done');
+    assert.equal(finalEvt2.result.status, 'aborted');
+
+    // Scenario 3: legacy cross-process record without liveControl fails fast without hanging
+    const legacySid = 'ext_legacy_nocontrol';
+    const liveDir = join(s.dataDir, 'external-workers', 'live-status');
+    mkdirSync(liveDir, { recursive: true });
+    writeFileSync(join(liveDir, `${legacySid}.json`), JSON.stringify({
+      updatedAt: Date.now(),
+      record: {
+        sessionId: legacySid,
+        runId: 'run_legacy_01',
+        pid: process.ppid,
+        backend: 'codex',
+        status: 'running',
+        phase: 'tool',
+        startedAt: Date.now() - 1000,
+        updatedAt: Date.now()
+      }
+    }));
+    const legacyRes = await sidecarService.sendMessage({ sessionId: legacySid, message: 'Hello', mode: 'steer', allowResume: false });
+    assert.equal(legacyRes.ok, false);
+    assert.equal(legacyRes.code, 'cross-process-worker');
+
+    // Cleanup removes per-session control directories and files
+    const controlDir = join(s.dataDir, 'external-workers', 'control');
+    sidecarService.deleteSession({ sessionId: sid1 });
+    sidecarService.deleteSession({ sessionId: sid2 });
+    const leftover = (() => {
+      try { return readdirSync(controlDir).filter(f => f === sid1 || f === sid2 || f.startsWith(`${sid1}.`) || f.startsWith(`${sid2}.`)); }
+      catch { return []; }
+    })();
+    assert.deepEqual(leftover, []);
+  } finally {
+    s.clean();
+  }
+});
+
+test('SubagentWorkspaceView and native-ui wire live steering, mode toggle, injected messages, and protocol interrupt cleanly', async () => {
+  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const nativeUiSrc = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const nativeHostSrc = readFileSync(new URL('../lib/native-host.mjs', import.meta.url), 'utf8');
+  assert.match(panelsSrc, /data-testid':`agy-subws-injected-\$\{ti\}-\$\{mi\}`/);
+  assert.match(panelsSrc, /disabled:!selectedId\|\|sending,/);
+  assert.equal(panelsSrc.includes('disabled:!selectedId||isSelectedRunning||sending'), false);
+  assert.match(nativeUiSrc, /method === 'external\.workers\.interrupt'/);
+  assert.match(nativeUiSrc, /interruptExternalWorker:/);
+  assert.match(nativeHostSrc, /request\.method === 'external\.workers\.interrupt'/);
+  assert.match(nativeHostSrc, /externalAgent\.sendMessage\(/);
 });

@@ -472,7 +472,8 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     listExternalWorkers: opts => (hooks.listExternalWorkers ? hooks.listExternalWorkers(opts) : Promise.resolve({ ok: true, enabled: false, codex: { available: false, version: '', source: '', path: '', defaultModel: '', defaultEffort: '', models: [] }, providers: [], activeWorkers: [], recentWorkers: [] })),
     getExternalWorkerStatus: opts => (hooks.getExternalWorkerStatus ? hooks.getExternalWorkerStatus(opts) : Promise.resolve({ ok: true, active: [], recent: [] })),
     getExternalWorkerDetail: id => (hooks.getExternalWorkerDetail ? hooks.getExternalWorkerDetail(id) : Promise.resolve({ ok: true, session: null })),
-    sendExternalWorkerMessage: (id, prompt, permission) => (hooks.sendExternalWorkerMessage ? hooks.sendExternalWorkerMessage(id, prompt, permission) : Promise.resolve({ ok: true, started: true, sessionId: id })),
+    sendExternalWorkerMessage: (id, prompt, permission, mode) => (hooks.sendExternalWorkerMessage ? hooks.sendExternalWorkerMessage(id, prompt, permission, mode) : Promise.resolve({ ok: true, started: true, sessionId: id })),
+    ...(hooks.interruptExternalWorker ? { interruptExternalWorker: (id, reason) => hooks.interruptExternalWorker(id, reason) } : {}),
     abortExternalWorker: id => (hooks.abortExternalWorker ? hooks.abortExternalWorker(id) : Promise.resolve({ ok: true, sessionId: id, signaled: true })),
     clearExternalWorkers: opts => (hooks.clearExternalWorkers ? hooks.clearExternalWorkers(opts) : Promise.resolve({ ok: true, cleared: 0 })),
     deleteExternalWorker: id => (hooks.deleteExternalWorker ? hooks.deleteExternalWorker(id) : Promise.resolve({ ok: true, deleted: true })),
@@ -4211,13 +4212,13 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
       listExternalWorkers: async () => ({ ok: true, enabled: true, providers: providersStore, activeWorkers: liveStatusResponse.active, recentWorkers: liveStatusResponse.recent }),
       getExternalWorkerStatus: async () => liveStatusResponse,
       getExternalWorkerDetail: async id => ({ ok: true, session: sessionDetails[id] || null }),
-      sendExternalWorkerMessage: async (id, prompt) => {
-        sentMessages.push({ id, prompt });
+      sendExternalWorkerMessage: async (id, prompt, permission, mode) => {
+        sentMessages.push({ id, prompt, ...(permission !== undefined ? { permission } : {}), ...(mode !== undefined ? { mode } : {}) });
         if (sendFailNext) {
           sendFailNext = false;
           return { ok: false, error: 'Subagent busy' };
         }
-        return { ok: true, started: true, sessionId: id };
+        return mode ? { ok: true, delivered: true, live: true, mode, sessionId: id } : { ok: true, started: true, sessionId: id };
       },
       abortExternalWorker: async sessionId => {
         abortWorkerCalls.push(sessionId);
@@ -4511,8 +4512,33 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   wsTree = ui.renderPage();
   assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-title')).trim(), 'Frontend UX Streamlining Engineer');
   assert.ok(ui.find(wsTree, 'agy-subws-live-status'));
+  assert.equal(ui.find(wsTree, 'agy-ext-subagent-input').props.disabled, false, 'Input stays enabled while subagent is running');
+  assert.ok(ui.find(wsTree, 'agy-ext-subagent-mode'), 'Delivery mode selector renders while running');
   assert.ok(ui.find(wsTree, 'agy-ext-subagent-stop'), 'Stop button appears while running');
-  assert.equal(ui.find(wsTree, 'agy-ext-subagent-send'), null, 'Send button hidden while running');
+  assert.ok(ui.find(wsTree, 'agy-ext-subagent-send'), 'Send button stays available while running');
+
+  // Sending steer/queue/interrupt while running delivers exact mode and preserves draft on error
+  ui.find(wsTree, 'agy-ext-subagent-input').props.onChange({ target: { value: 'Prioritize tests' } });
+  wsTree = ui.renderPage();
+  assert.equal(ui.find(wsTree, 'agy-ext-subagent-send').props.disabled, false);
+  ui.find(wsTree, 'agy-ext-subagent-send').props.onClick();
+  await new Promise(r => setImmediate(r));
+  wsTree = ui.renderPage();
+  assert.deepEqual(sentMessages[2], { id: 'sub_active', prompt: 'Prioritize tests', mode: 'steer' });
+  assert.equal(ui.find(wsTree, 'agy-ext-subagent-input').props.value, '');
+
+  ui.find(wsTree, 'agy-ext-subagent-mode-interrupt').props.onClick();
+  wsTree = ui.renderPage();
+  ui.find(wsTree, 'agy-ext-subagent-input').props.onChange({ target: { value: 'Switch to lint' } });
+  wsTree = ui.renderPage();
+  sendFailNext = true;
+  ui.find(wsTree, 'agy-ext-subagent-send').props.onClick();
+  await new Promise(r => setImmediate(r));
+  wsTree = ui.renderPage();
+  assert.deepEqual(sentMessages[3], { id: 'sub_active', prompt: 'Switch to lint', mode: 'interrupt' });
+  assert.equal(ui.find(wsTree, 'agy-ext-subagent-input').props.value, 'Switch to lint', 'Failed live redirect preserves draft');
+  ui.find(wsTree, 'agy-ext-subagent-input').props.onChange({ target: { value: '' } });
+  wsTree = ui.renderPage();
 
   // Clicking Stop aborts running subagent -> clear completed button appears in right sidebar header next to 已完成
   ui.find(wsTree, 'agy-ext-subagent-stop').props.onClick();
